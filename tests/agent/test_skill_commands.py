@@ -61,6 +61,17 @@ class TestScanSkillCommands:
             result = scan_skill_commands()
         assert result == {}
 
+    def test_returns_mapping_in_sorted_key_order(self, tmp_path):
+        """WS-1.1 byte-stable prefix: the returned mapping is sorted by key
+        regardless of on-disk order, so the skills index embedded in the
+        system prompt is byte-stable across rebuilds."""
+        for name in ("zeta-skill", "alpha-skill", "mid-skill"):
+            _make_skill(tmp_path, name)
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = scan_skill_commands()
+        assert list(result) == sorted(result)
+        assert list(result) == ["/alpha-skill", "/mid-skill", "/zeta-skill"]
+
     def test_excludes_incompatible_platform(self, tmp_path):
         """macOS-only skills should not register slash commands on Linux."""
         with (

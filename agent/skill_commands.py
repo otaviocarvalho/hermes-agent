@@ -301,6 +301,11 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
                     continue
     except Exception:
         pass
+    # WS-1.1 byte-stable prefix: return the mapping in sorted key order so
+    # every consumer (skills index in the system prompt included) sees a
+    # byte-stable ordering regardless of filesystem enumeration order —
+    # belt-and-suspenders over iter_skill_index_files' sorted scan.
+    _skill_commands = dict(sorted(_skill_commands.items()))
     return _skill_commands
 
 

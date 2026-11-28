@@ -5156,7 +5156,8 @@ class AIAgent:
         #   3. Persistent memory (frozen snapshot)
         #   4. Skills guidance (if skills tools are loaded)
         #   5. Context files (AGENTS.md, .cursorrules — SOUL.md excluded here when used as identity)
-        #   6. Current date & time (frozen at build time)
+        #   6. Model/provider identity (config-stable; no clock or session id —
+        #      WS-1.1: the prefix must be byte-stable across rebuilds)
         #   7. Platform-specific formatting hint
 
         # Try SOUL.md as primary identity unless the caller explicitly skipped it.
@@ -5285,16 +5286,22 @@ class AIAgent:
             if context_files_prompt:
                 prompt_parts.append(context_files_prompt)
 
-        from hermes_time import now as _hermes_now
-        now = _hermes_now()
-        timestamp_line = f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}"
-        if self.pass_session_id and self.session_id:
-            timestamp_line += f"\nSession ID: {self.session_id}"
+        # WS-1.1 byte-stable prefix: the wall-clock "Conversation started:"
+        # line and the per-rotation "Session ID:" line are deliberately NOT
+        # in the prompt. _invalidate_system_prompt() fires between
+        # consecutive requests (context-compression session rotation,
+        # model/runtime changes), so anything time- or uuid-derived here
+        # changed the prefix bytes and providers re-prefilled the whole
+        # system prompt. Current time stays available to the agent via the
+        # terminal (prompt_builder mandatory-tool-use guidance), and session
+        # identity travels in the X-Session-Id header. Model/Provider remain:
+        # they are config-stable within a session.
+        stable_meta_line = ""
         if self.model:
-            timestamp_line += f"\nModel: {self.model}"
+            stable_meta_line += f"\nModel: {self.model}"
         if self.provider:
-            timestamp_line += f"\nProvider: {self.provider}"
-        prompt_parts.append(timestamp_line)
+            stable_meta_line += f"\nProvider: {self.provider}"
+        prompt_parts.append(stable_meta_line)
 
         # Alibaba Coding Plan API always returns "glm-4.7" as model name regardless
         # of the requested model. Inject explicit model identity into the system prompt
@@ -8675,8 +8682,51 @@ class AIAgent:
                     content[-1]["cache_control"] = {"type": "ephemeral"}
                 break
 
+    def _append_prefix_capture(self, api_messages: list) -> None:
+        """WS-1.1 byte-stable prefix: env-gated capture of outgoing prompt bytes.
+
+        When ``ARAPUKA_CAPTURE_DIR`` is set, append one JSONL record
+        ``{"ts", "prompt", "sha256"}`` to ``<dir>/captures.jsonl`` — the
+        arapuka harness (``bin/arapuka-prefix-diff``) byte-diffs consecutive
+        records to locate system-prompt churn. Fully try/except-wrapped: a
+        capture failure must never affect the outgoing request. Env unset =
+        zero behavior change.
+        """
+        capture_dir = os.environ.get("ARAPUKA_CAPTURE_DIR")
+        if not capture_dir:
+            return
+        try:
+            prompt_text = ""
+            for msg in api_messages or []:
+                if isinstance(msg, dict) and msg.get("role") == "system":
+                    content = msg.get("content")
+                    if isinstance(content, str):
+                        prompt_text = content
+                    elif isinstance(content, list):
+                        prompt_text = "\n".join(
+                            part.get("text", "")
+                            for part in content
+                            if isinstance(part, dict) and isinstance(part.get("text"), str)
+                        )
+                    break
+            record = {
+                "ts": time.time(),
+                "prompt": prompt_text,
+                "sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+            }
+            os.makedirs(capture_dir, exist_ok=True)
+            with open(os.path.join(capture_dir, "captures.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record) + "\n")
+        except Exception:
+            pass
+
     def _build_api_kwargs(self, api_messages: list) -> dict:
         """Build the keyword arguments dict for the active API mode."""
+        # WS-1.1 byte-stable prefix: env-gated capture hook. Every outgoing
+        # request path funnels through _build_api_kwargs, so one call site
+        # covers all API modes. Unset env = zero behavior change.
+        if os.environ.get("ARAPUKA_CAPTURE_DIR"):
+            self._append_prefix_capture(api_messages)
         if self.api_mode == "anthropic_messages":
             _transport = self._get_transport()
             anthropic_messages = self._prepare_anthropic_messages_for_api(api_messages)

@@ -948,10 +948,38 @@ class TestBuildSystemPrompt:
         prompt = agent._build_system_prompt()
         assert MEMORY_GUIDANCE not in prompt
 
-    def test_includes_datetime(self, agent):
+    def test_datetime_and_session_id_excluded_for_byte_stability(self, agent):
+        # WS-1.1: the wall-clock "Conversation started:" line and the
+        # per-rotation "Session ID:" line must stay OUT of the system prompt
+        # — they churned the prefix bytes across consecutive requests and
+        # defeated provider prompt caching. Time is available via the
+        # terminal; session identity travels in the X-Session-Id header.
+        agent.session_id = "sess-abc"
+        agent.pass_session_id = True
         prompt = agent._build_system_prompt()
-        # Should contain current date info like "Conversation started:"
-        assert "Conversation started:" in prompt
+        assert "Conversation started:" not in prompt
+        assert "Session ID:" not in prompt
+
+    def test_model_provider_lines_remain(self, agent):
+        # Config-stable identity lines stay in the prompt (WS-1.1).
+        agent.model = "z-ai/glm-5.3-flash"
+        agent.provider = "openrouter"
+        prompt = agent._build_system_prompt()
+        assert "\nModel: z-ai/glm-5.3-flash" in prompt
+        assert "\nProvider: openrouter" in prompt
+
+    def test_rebuilt_system_prompt_is_byte_stable(self, agent):
+        # WS-1.1 AC 1: consecutive rebuilds (what a provider sees across two
+        # requests after _invalidate_system_prompt) must be byte-identical.
+        agent.model = "z-ai/glm-5.3-flash"
+        agent.provider = "openrouter"
+        agent.session_id = "sess-abc"
+        agent.pass_session_id = True
+        first = agent._build_system_prompt()
+        agent._invalidate_system_prompt()
+        agent.session_id = "sess-rotated"  # rotation churns the id...
+        second = agent._build_system_prompt()
+        assert first.encode("utf-8") == second.encode("utf-8")
 
     def test_includes_nous_subscription_prompt(self, agent, monkeypatch):
         monkeypatch.setattr(run_agent, "build_nous_subscription_prompt", lambda tool_names: "NOUS SUBSCRIPTION BLOCK")
@@ -1141,6 +1169,51 @@ class TestBuildApiKwargs:
         assert kwargs["model"] == agent.model
         assert kwargs["messages"] is messages
         assert kwargs["timeout"] == 1800.0
+
+    def test_prefix_capture_env_unset_writes_nothing(self, agent, tmp_path, monkeypatch):
+        """WS-1.1: ARAPUKA_CAPTURE_DIR unset = zero behavior change."""
+        monkeypatch.delenv("ARAPUKA_CAPTURE_DIR", raising=False)
+        messages = [{"role": "system", "content": "sp"}, {"role": "user", "content": "hi"}]
+        agent._build_api_kwargs(messages)
+        assert not (tmp_path / "captures.jsonl").exists()
+
+    def test_prefix_capture_env_set_appends_record(self, agent, tmp_path, monkeypatch):
+        """WS-1.1: env set → one JSONL record {"ts","prompt","sha256"} per request."""
+        import hashlib as _hashlib
+
+        capture_dir = tmp_path / "captures"
+        monkeypatch.setenv("ARAPUKA_CAPTURE_DIR", str(capture_dir))
+        sp = "the system prompt bytes"
+        messages = [{"role": "system", "content": sp}, {"role": "user", "content": "hi"}]
+        agent._build_api_kwargs(messages)
+        agent._build_api_kwargs(messages)
+        lines = (capture_dir / "captures.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        rec = json.loads(lines[0])
+        assert set(rec) == {"ts", "prompt", "sha256"}
+        assert rec["prompt"] == sp
+        assert rec["sha256"] == _hashlib.sha256(sp.encode("utf-8")).hexdigest()
+
+    def test_prefix_capture_never_breaks_the_request(self, agent, tmp_path, monkeypatch):
+        """WS-1.1: a capture failure is swallowed — kwargs are still returned."""
+        monkeypatch.setenv("ARAPUKA_CAPTURE_DIR", str(tmp_path / "captures"))
+        # Force os.makedirs to fail inside the hook.
+        monkeypatch.setattr(run_agent.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(OSError("nope")))
+        messages = [{"role": "system", "content": "sp"}, {"role": "user", "content": "hi"}]
+        kwargs = agent._build_api_kwargs(messages)
+        assert kwargs["model"] == agent.model
+
+    def test_prefix_capture_extracts_system_from_content_list(self, agent, tmp_path, monkeypatch):
+        """WS-1.1: list-content system messages are joined into the captured bytes."""
+        capture_dir = tmp_path / "captures"
+        monkeypatch.setenv("ARAPUKA_CAPTURE_DIR", str(capture_dir))
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": "alpha"}, {"type": "text", "text": "beta"}]},
+            {"role": "user", "content": "hi"},
+        ]
+        agent._build_api_kwargs(messages)
+        rec = json.loads((capture_dir / "captures.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        assert rec["prompt"] == "alpha\nbeta"
 
     def test_public_moonshot_kimi_k2_5_omits_temperature(self, agent):
         """Kimi models should NOT have client-side temperature overrides.
