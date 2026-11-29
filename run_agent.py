@@ -882,6 +882,112 @@ def _qwen_portal_headers() -> dict:
     }
 
 
+# =========================================================================
+# WS-1.2 prompt diet: env-gated short skills index + fetch-on-use
+# =========================================================================
+
+_PROMPT_DIET_ENV = "ARAPUKA_PROMPT_DIET"
+_PROMPT_DIET_DESCRIPTION_PLACEHOLDER = "(no description)"
+
+
+def _prompt_diet_enabled() -> bool:
+    """Return True when the WS-1.2 prompt diet is enabled.
+
+    ``ARAPUKA_PROMPT_DIET`` opts the system prompt into the short skills
+    index (one ``name: description`` line per skill; full skill content is
+    fetched on use). Unset — or any unrecognized value — keeps the pre-diet
+    builder output byte-for-byte (an invalid toggle value behaves as unset,
+    so reverting is available per call, mirroring WS-1.1's capture hook).
+    """
+    raw = os.environ.get(_PROMPT_DIET_ENV, "")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _build_diet_skills_index(available_tools=None, available_toolsets=None) -> str:
+    """Build the WS-1.2 diet skills index: short, sorted, byte-stable.
+
+    One line per skill — ``name: one-line description`` — sorted by name.
+    Descriptions come from each skill's frontmatter ``description:`` field
+    (deterministic placeholder when absent — the index never emits unstable
+    bytes). Skill bodies are never included: full content ships only via the
+    existing fetch-on-use paths (skill-command injection as a user message,
+    or the skill_view tool) — those resolve skills from disk by name and do
+    not depend on this index.
+
+    Mirrors the full index's catalog semantics (platform compatibility,
+    disabled skills, conditional activation, local-dir precedence over
+    external dirs) so the diet changes only how each skill is rendered,
+    never which skills are listed. Built per call from the skills dir —
+    sorted output only, no timestamps or volatile fields, so two consecutive
+    builds are byte-identical (WS-1.1 interplay).
+    """
+    try:
+        from agent.prompt_builder import _skill_should_show
+        from agent.skill_utils import (
+            extract_skill_conditions,
+            extract_skill_description,
+            get_disabled_skill_names,
+            get_external_skills_dirs,
+            iter_skill_index_files,
+            parse_frontmatter,
+            skill_matches_platform,
+        )
+        from hermes_constants import get_skills_dir
+    except Exception:
+        return ""
+
+    dirs_to_scan = []
+    local_dir = get_skills_dir()
+    if local_dir.exists():
+        dirs_to_scan.append(local_dir)
+    dirs_to_scan.extend(get_external_skills_dirs())
+
+    disabled = get_disabled_skill_names()
+    entries: dict = {}
+    for scan_dir in dirs_to_scan:
+        for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
+            try:
+                frontmatter, _body = parse_frontmatter(
+                    skill_md.read_text(encoding="utf-8")
+                )
+            except Exception:
+                continue
+            if not skill_matches_platform(frontmatter):
+                continue
+            name = str(frontmatter.get("name") or skill_md.parent.name).strip()
+            if not name or name in disabled or name in entries:
+                continue
+            if not _skill_should_show(
+                extract_skill_conditions(frontmatter),
+                available_tools,
+                available_toolsets,
+            ):
+                continue
+            # One line per skill: collapse the description to a single line.
+            # Missing/empty description -> deterministic placeholder, never
+            # unstable bytes.
+            desc = " ".join(str(extract_skill_description(frontmatter) or "").split())
+            if not desc:
+                desc = _PROMPT_DIET_DESCRIPTION_PLACEHOLDER
+            entries[name] = desc
+
+    if not entries:
+        return ""
+
+    lines = [f"{name}: {entries[name]}" for name in sorted(entries)]
+    return (
+        "## Skills\n"
+        "One line per skill below (name: description). If a skill matches the "
+        "task, load it with skill_view(name) or the matching /skill command "
+        "before replying — full skill content is fetched on use; this index "
+        "deliberately does not carry skill bodies.\n"
+        "\n"
+        "<available_skills>\n"
+        + "\n".join(lines) + "\n"
+        "</available_skills>"
+    )
+
+
 class AIAgent:
     """
     AI Agent with tool calling capabilities.
@@ -5266,10 +5372,19 @@ class AIAgent:
                 )
                 if toolset
             }
-            skills_prompt = build_skills_system_prompt(
-                available_tools=self.valid_tool_names,
-                available_toolsets=avail_toolsets,
-            )
+            # WS-1.2 prompt diet: env-gated short index. With the
+            # toggle unset this takes the exact same builder call as
+            # before, so the output stays byte-identical (C1).
+            if _prompt_diet_enabled():
+                skills_prompt = _build_diet_skills_index(
+                    available_tools=self.valid_tool_names,
+                    available_toolsets=avail_toolsets,
+                )
+            else:
+                skills_prompt = build_skills_system_prompt(
+                    available_tools=self.valid_tool_names,
+                    available_toolsets=avail_toolsets,
+                )
         else:
             skills_prompt = ""
         if skills_prompt:
