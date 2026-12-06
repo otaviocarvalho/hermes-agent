@@ -2064,6 +2064,9 @@ class TelegramAdapter(BasePlatformAdapter):
 
         # --- Update prompt callbacks ---
         if not data.startswith("update_prompt:"):
+            # Unknown callback family: hand the tap to the chat's agent
+            # (see _forward_unknown_callback) instead of dropping it.
+            await self._forward_unknown_callback(query, data)
             return
         answer = data.split(":", 1)[1]  # "y" or "n"
         caller_id = str(getattr(query.from_user, "id", ""))
@@ -2099,6 +2102,41 @@ class TelegramAdapter(BasePlatformAdapter):
                         answer, getattr(query.from_user, "id", "unknown"))
         except Exception as exc:
             logger.error("Failed to write update response from callback: %s", exc)
+
+    async def _forward_unknown_callback(self, query, data: str) -> None:
+        """Deliver an unrecognized inline-button tap to the chat's agent.
+
+        The gateway natively answers only its own callback families (model
+        picker, exec approval, slash confirm, update prompt).  Any other
+        callback_data can only come from buttons posted by this same bot
+        through the raw Bot API (ops scripts, cron watchers, integrations),
+        so the generic behavior is to forward the tap as a synthetic text
+        message -- ``[button] <callback_data>`` -- attributed to whoever
+        pressed it.  The normal text pipeline then routes it like any other
+        chat message (thread/session routing and text aggregation included).
+
+        Disable with config extra ``forward_unknown_callbacks: false``.
+        """
+        if not self.config.extra.get("forward_unknown_callbacks", True):
+            await query.answer()
+            return
+        msg = query.message
+        # Buttons on old messages may surface as inaccessible objects
+        # without from_user, and the message may be gone entirely.  Either
+        # way there is nothing to route -- just ack the tap.
+        if msg is None or getattr(msg, "from_user", None) is None:
+            await query.answer()
+            return
+        await query.answer()  # stop the client spinner; no toast
+        event = self._build_message_event(msg, MessageType.TEXT)
+        # The tapped message belongs to the bot; attribute the tap to the
+        # human who pressed the button.
+        tapper = query.from_user
+        if tapper is not None:
+            event.source.user_id = str(tapper.id)
+            event.source.user_name = tapper.full_name
+        event.text = f"[button] {data}"
+        self._enqueue_text_event(event)
 
     def _missing_media_path_error(self, label: str, path: str) -> str:
         """Build an actionable file-not-found error for gateway MEDIA delivery.
