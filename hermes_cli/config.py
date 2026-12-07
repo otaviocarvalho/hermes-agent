@@ -998,6 +998,12 @@ DEFAULT_CONFIG = {
         "provider": "",    # e.g. "openrouter" (empty = inherit parent provider + credentials)
         "base_url": "",    # direct OpenAI-compatible endpoint for subagents
         "api_key": "",     # API key for delegation.base_url (falls back to OPENAI_API_KEY)
+        # Per-lane fallback chain for subagents: list of {model, provider} entries
+        # (same shape as the root fallback_providers key). When set, delegated
+        # children fail over through this chain instead of inheriting the
+        # parent's fallback_providers — e.g. a local-primary lane that should
+        # fail over to a like-for-like cloud model. Empty = inherit.
+        "fallback_providers": [],
         # When delegate_task narrows child toolsets explicitly, preserve any
         # MCP toolsets the parent already has enabled. On by default so
         # narrowing (e.g. toolsets=["web","browser"]) expresses "I want these

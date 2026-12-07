@@ -1066,6 +1066,31 @@ def _build_child_agent(
     # fallback_model parameter (which handles both list and dict forms).
     parent_fallback = getattr(parent_agent, "_fallback_chain", None) or None
 
+    # Per-lane override: delegation.fallback_providers (list of {model, provider}
+    # entries, same shape as the root fallback_providers key) replaces the
+    # inherited chain for delegated children. Use case: a lane routed to a
+    # different provider (e.g. a local engine as primary) that should fail over
+    # to a like-for-like cloud model instead of the parent's own fallback.
+    # Empty/unset = inherit the parent's chain unchanged.
+    lane_fallback = delegation_cfg.get("fallback_providers") or []
+    if lane_fallback:
+        normalized_lane_fallback = []
+        for entry in lane_fallback:
+            if isinstance(entry, dict):
+                fb_model = str(entry.get("model") or "").strip()
+                fb_provider = str(entry.get("provider") or "").strip() or None
+                if fb_model:
+                    normalized_lane_fallback.append(
+                        {"model": fb_model, "provider": fb_provider}
+                    )
+        if normalized_lane_fallback:
+            parent_fallback = normalized_lane_fallback
+        else:
+            logger.warning(
+                "delegation.fallback_providers set but contains no valid "
+                "{model, provider} entries — inheriting parent fallback chain"
+            )
+
     # Inherit the parent's OpenRouter provider-preference filters by default
     # (so subagents routed to the same provider honour the same routing
     # constraints).  BUT: when `delegation.provider` is set the user is
