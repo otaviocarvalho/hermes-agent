@@ -160,8 +160,13 @@ class TestBuildJobPromptContextFrom:
         assert "News: AI boom" in prompt
         assert "Weather: Sunny" in prompt
 
-    def test_context_injected_before_prompt(self, cron_env):
-        """Context should appear before the job's own prompt."""
+    def test_context_injected_after_prompt(self, cron_env):
+        """Volatile context goes AFTER the job's own prompt (prefix-cache law).
+
+        The stable job prompt must stay at the top of the assembled message so a
+        cron tick can reuse the previous tick's prefix from a prefix-caching
+        engine; injected context changes every run and therefore lives at the end.
+        """
         from cron.jobs import create_job, OUTPUT_DIR
         from cron.scheduler import _build_job_prompt
 
@@ -178,7 +183,7 @@ class TestBuildJobPromptContextFrom:
         prompt = _build_job_prompt(job_b)
         context_pos = prompt.find("Context data")
         prompt_pos = prompt.find("Process the data above")
-        assert context_pos < prompt_pos
+        assert prompt_pos < context_pos
 
     def test_output_truncated_at_8k_chars(self, cron_env):
         """Output longer than 8000 chars should be truncated."""
