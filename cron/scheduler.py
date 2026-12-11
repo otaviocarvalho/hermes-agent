@@ -833,6 +833,13 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
     prompt = job.get("prompt", "")
     skills = job.get("skills")
 
+    # Volatile blocks (script output, referenced-job output) are collected here
+    # and appended at the END of the assembled prompt — never prepended. A cron
+    # tick repeats the same stable text every run; keeping the prefix byte-stable
+    # lets a prefix-caching engine (Hearth/Avalon slot affinity) hit on the KV of
+    # the previous tick instead of re-prefilling the whole prompt cold each time.
+    volatile: list[str] = []
+
     # Run data-collection script if configured, inject output as context.
     script_path = job.get("script")
     if script_path:
@@ -842,22 +849,20 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
             success, script_output = _run_job_script(script_path)
         if success:
             if script_output:
-                prompt = (
+                volatile.append(
                     "## Script Output\n"
                     "The following data was collected by a pre-run script. "
                     "Use it as context for your analysis.\n\n"
-                    f"```\n{script_output}\n```\n\n"
-                    f"{prompt}"
+                    f"```\n{script_output}\n```"
                 )
             else:
                 # Script produced no output — nothing to report, skip AI call.
                 return None
         else:
-            prompt = (
+            volatile.append(
                 "## Script Error\n"
                 "The data-collection script failed. Report this to the user.\n\n"
-                f"```\n{script_output}\n```\n\n"
-                f"{prompt}"
+                f"```\n{script_output}\n```"
             )
 
     # Inject output from referenced cron jobs as context.
@@ -888,12 +893,11 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
                 if len(latest_output) > _MAX_CONTEXT_CHARS:
                     latest_output = latest_output[:_MAX_CONTEXT_CHARS] + "\n\n[... output truncated ...]"
                 if latest_output:
-                    prompt = (
+                    volatile.append(
                         f"## Output from job '{source_job_id}'\n"
                         "The following is the most recent output from a preceding "
                         "cron job. Use it as context for your analysis.\n\n"
-                        f"```\n{latest_output}\n```\n\n"
-                        f"{prompt}"
+                        f"```\n{latest_output}\n```"
                     )
                 else:
                     continue  # silent skip — empty output
@@ -915,13 +919,16 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         "findings normally, or say [SILENT] and nothing more.]\n\n"
     )
     prompt = cron_hint + prompt
+    # Volatile context goes last: everything above it is byte-stable across
+    # ticks, so the engine can reuse the previous tick's prefix from cache.
+    tail = ("\n\n" + "\n\n".join(volatile)) if volatile else ""
     if skills is None:
         legacy = job.get("skill")
         skills = [legacy] if legacy else []
 
     skill_names = [str(name).strip() for name in skills if str(name).strip()]
     if not skill_names:
-        return _scan_assembled_cron_prompt(prompt, job)
+        return _scan_assembled_cron_prompt(prompt + tail, job)
 
     from tools.skills_tool import skill_view
     from tools.skill_usage import bump_use
@@ -964,7 +971,7 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
 
     if prompt:
         parts.extend(["", f"The user has provided the following instruction alongside the skill invocation: {prompt}"])
-    return _scan_assembled_cron_prompt("\n".join(parts), job)
+    return _scan_assembled_cron_prompt("\n".join(parts) + tail, job)
 
 
 def _scan_assembled_cron_prompt(assembled: str, job: dict) -> str:
@@ -1413,6 +1420,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             skip_memory=True,  # Cron system prompts would corrupt user representations
             platform="cron",
             session_id=_cron_session_id,
+            # Stable per-JOB identity for the X-Session-Id header (WS-2.3): the
+            # per-tick session_id above carries a timestamp, so without this every
+            # tick would look like a brand-new session to the engine and Hearth
+            # would drop its affinity slot (cold prefill every run).
+            gateway_session_key=f"cron:{job_id}",
             session_db=_session_db,
         )
         

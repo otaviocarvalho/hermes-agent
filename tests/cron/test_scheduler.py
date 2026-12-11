@@ -2381,3 +2381,68 @@ class TestSendMediaTimeoutCancelsFuture:
         # 2. Second file still got dispatched — one timeout doesn't abort the batch
         adapter.send_video.assert_called_once()
         assert adapter.send_video.call_args[1]["video_path"] == "/tmp/fast.mp4"
+
+
+class TestCronSessionAffinity:
+    """Every cron tick must present the same engine-side identity.
+
+    The storage session_id is unique per run (a timestamp is baked into it); the
+    X-Session-Id header is derived from gateway_session_key, which must be stable
+    per JOB, otherwise Hearth drops the affinity slot and every tick runs cold.
+    """
+
+    @staticmethod
+    def _run_capturing(tmp_path, job, monkeypatch):
+        captured = {}
+        fake_db = MagicMock()
+
+        for var in (
+            "HERMES_CRON_AUTO_DELIVER_PLATFORM",
+            "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+            "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        class FakeAgent:
+            def __init__(self, *args, **kwargs):
+                captured.update(kwargs)
+
+            def run_conversation(self, *args, **kwargs):
+                return {"final_response": "ok"}
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "***",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent", FakeAgent):
+            success, output, final_response, error = run_job(job)
+
+        assert success is True, error
+        return captured
+
+    def test_affinity_key_is_stable_per_job(self, tmp_path, monkeypatch):
+        job = {"id": "affinityjob01", "name": "nightly", "prompt": "hi"}
+
+        first = self._run_capturing(tmp_path, job, monkeypatch)
+        second = self._run_capturing(tmp_path, job, monkeypatch)
+
+        assert first["gateway_session_key"] == "cron:affinityjob01"
+        assert second["gateway_session_key"] == first["gateway_session_key"]
+        # Storage identity stays per-run so ticks never share a transcript.
+        assert first["session_id"].startswith("cron_affinityjob01_")
+        assert "gateway_session_key" in second
+
+    def test_different_jobs_get_different_affinity_keys(self, tmp_path, monkeypatch):
+        a = self._run_capturing(tmp_path, {"id": "jobAAA", "name": "a", "prompt": "hi"}, monkeypatch)
+        b = self._run_capturing(tmp_path, {"id": "jobBBB", "name": "b", "prompt": "hi"}, monkeypatch)
+
+        assert a["gateway_session_key"] == "cron:jobAAA"
+        assert b["gateway_session_key"] == "cron:jobBBB"
+        assert a["gateway_session_key"] != b["gateway_session_key"]
